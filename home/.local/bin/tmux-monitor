@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""tmux-monitor: what is each Claude session doing?
+
+Data sources (in priority order):
+  1. ~/.claude/monitor/state/<pane>.json   written by claude-monitor-event (hooks)
+  2. process tree (ps)                      running shell commands, incl. background shells
+  3. screen scrape of the pane              fallback only, when a Claude pane has no hook data
+"""
+import curses, json, os, re, subprocess, sys, time, traceback
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from claude_monitor_common import reconcile
+
+HOME = os.path.expanduser('~')
+STATE_DIR = os.path.join(HOME, '.claude/monitor/state')
+ERR_FILE = os.path.join(HOME, '.claude/monitor/monitor.err')
+
+VERSION_RE = re.compile(r'^\d+(\.\d+)+$')
+BRAILLE = set('⠁⠂⠄⠈⠐⠠⡀⢀⠌⠃⠆⡄⢂⠅⡁⢁⠉⠙⠹⠸⠼⠴⠦⠧⠇⠏⠋')
+SHELL_WRAPPER = re.compile(r'^/bin/(zsh|bash) -c ')
+
+
+# ── helpers ────────────────────────────────────────────────────────────────
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True).stdout
+
+
+def fmt_dur(sec):
+    sec = max(0, int(sec))
+    if sec < 60:
+        return f'{sec}s'
+    if sec < 3600:
+        return f'{sec // 60}m{sec % 60:02d}s'
+    return f'{sec // 3600}h{(sec % 3600) // 60:02d}m'
+
+
+def etime_to_sec(s):
+    days = 0
+    if '-' in s:
+        d, s = s.split('-', 1)
+        days = int(d)
+    parts = [int(p) for p in s.split(':')]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+def trunc(s, n):
+    s = re.sub(r'\s+', ' ', s or '').strip()
+    return s if len(s) <= n else s[: max(0, n - 1)] + '…'
+
+
+def short_cmd(cmd):
+    """Strip the directory from the executable (macOS Python.app -> python3)."""
+    parts = cmd.split(None, 1)
+    exe = os.path.basename(parts[0])
+    if exe == 'Python':
+        exe = 'python3'
+    return exe + (' ' + parts[1] if len(parts) > 1 else '')
+
+
+def wrapper_command(wrapper_cmd):
+    """Original command text from Claude's `zsh -c '... eval '<cmd>' < /dev/null && pwd -P ...'` wrapper."""
+    i = wrapper_cmd.find("eval '")
+    if i < 0:
+        return None
+    j = wrapper_cmd.rfind("' < /dev/null")
+    text = wrapper_cmd[i + 6: j] if j > i else wrapper_cmd[i + 6:]
+    text = text.replace('\\012', '\n').replace("'\"'\"'", "'")  # ps shows newlines as \012
+    m = re.search(r'<<-?\s*[\'"]?\w+', text)  # show the command, not the heredoc body
+    return text[: m.start()].rstrip() + ' <<heredoc' if m else text
+
+
+# (regex, label); the earliest match in the command wins, so `cd x && dbt build | tail` -> dbt build
+KINDS = [
+    (r'\bsnow(sql)?\s', lambda m: 'snowflake'),
+    (r'\bdbt\s+(build|run|test|compile|parse|ls|seed|snapshot|docs|deps|clone|run-operation)\b', lambda m: 'dbt ' + m.group(1)),
+    (r'\b(python3?|uv run|pytest)\b', lambda m: 'python'),
+    (r'\b(terragrunt|terraform)\s+(plan|apply|init|validate|run-all)\b', lambda m: m.group(1) + ' ' + m.group(2)),
+    (r'\bsqlfluff\s+(\w+)', lambda m: 'sqlfluff ' + m.group(1)),
+    (r'\baf\s+\w+|\bairflow\b', lambda m: 'airflow'),
+    (r'\bomni\s+\w+', lambda m: 'omni cli'),
+    (r'\bgh\s+\w+', lambda m: 'gh'),
+    (r'\bgit\s+\w+', lambda m: 'git'),
+    (r'\bcurl\b', lambda m: 'curl'),
+    (r'\bmake\b', lambda m: 'make'),
+]
+
+
+# a command word must start a command: line start, or after ; & | ( newline, past env-prefix words
+CMD_POS = r'(?:^|[;&|(\n])\s*(?:(?:time|nohup|sudo|env|command|exec)\s+|\w+=\S*\s+|timeout\s+\d+\w*\s+)*'
+KINDS = [(re.compile(CMD_POS + rx), label) for rx, label in KINDS]
+
+
+def sanitize(cmd):
+    """Drop heredoc bodies and blank out quoted strings so only real command words remain."""
+    m = re.search(r'<<-?\s*[\'"]?\w+', cmd)
+    if m:
+        cmd = cmd[: m.start()]
+    return re.sub(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'', lambda q: ' ' * len(q.group()), cmd)
+
+
+def classify(cmd):
+    best = None
+    cmd = sanitize(cmd)
+    for rx, label in KINDS:
+        m = rx.search(cmd)
+        if m and (best is None or m.start() < best[0]):
+            best = (m.start(), label(m))
+    return best[1] if best else 'shell'
+
+
+# ── data collection ────────────────────────────────────────────────────────
+def get_panes():
+    fmt = '#{pane_id}|#{window_index}.#{pane_index}|#{window_name}|#{pane_current_command}|#{pane_pid}|#{pane_title}|#{pane_current_path}'
+    out = []
+    for line in run(['tmux', 'list-panes', '-a', '-F', fmt]).strip().splitlines():
+        p = line.split('|', 6)
+        if len(p) == 7:
+            out.append(dict(id=p[0], idx=p[1], win=p[2], cmd=p[3], pid=p[4], title=p[5], path=p[6]))
+    return out
+
+
+class ProcTree:
+    def __init__(self):
+        self.rows = {}
+        self.kids = {}
+        for line in run(['ps', '-axo', 'pid=,ppid=,etime=,command=']).splitlines():
+            parts = line.split(None, 3)
+            if len(parts) < 4:
+                continue
+            pid, ppid, et, cmd = parts
+            try:
+                self.rows[pid] = (ppid, etime_to_sec(et), cmd)
+            except ValueError:
+                continue
+            self.kids.setdefault(ppid, []).append(pid)
+
+    def descendants(self, root):
+        """Root itself (a pane started as `claude ...` has no shell above it) plus everything below."""
+        out, stack = ([root] if root in self.rows else []), list(self.kids.get(root, []))
+        while stack:
+            p = stack.pop()
+            out.append(p)
+            stack.extend(self.kids.get(p, []))
+        return out
+
+    def has_claude(self, root):
+        for p in self.descendants(root):
+            first = self.rows[p][2].split(None, 1)[0]
+            if os.path.basename(first) == 'claude':
+                return True
+        return False
+
+    def shell_tasks(self, root):
+        """Running shell commands under this pane's claude: [(age_sec, leaf_cmd)]."""
+        tasks = []
+        for p in self.descendants(root):
+            ppid, et, cmd = self.rows[p]
+            if not SHELL_WRAPPER.match(cmd):
+                continue
+            leaves = [d for d in self.descendants(p) if d not in self.kids]
+            if not leaves:
+                continue
+            leaf = max(leaves, key=lambda d: self.rows[d][1])
+            full = wrapper_command(cmd)
+            if not full:
+                continue  # login-shell init (conda hook etc.) hasn't reached the real command yet
+            tasks.append((et, full))
+        return sorted(tasks, reverse=True)
+
+
+SCRAPE_SINCE = {}  # pane_id -> (scraped_state, since_ts), for panes without hook data
+
+
+def read_state(pane_id):
+    try:
+        return json.load(open(os.path.join(STATE_DIR, pane_id.lstrip('%') + '.json')))
+    except Exception:
+        return None
+
+
+def scrape_state(pane):
+    """Fallback for Claude panes with no hook data."""
+    body = run(['tmux', 'capture-pane', '-p', '-S', '-50', '-t', pane['id']])
+    lines = [l for l in body.splitlines() if l.strip()]
+    tail = '\n'.join(lines[-12:])
+    if pane['title'][:1] in BRAILLE:
+        return 'working'
+    if any(x in tail for x in ['1. Yes', 'shift+tab to approve', 'ctrl-g to edit']):
+        return 'waiting'
+    return 'idle'
+
+
+def prune_orphan_state(panes):
+    """Delete state/lock files for panes that no longer exist (window closed without SessionEnd)."""
+    live = {p['id'].lstrip('%') for p in panes}
+    try:
+        names = os.listdir(STATE_DIR)
+    except OSError:
+        return
+    for n in names:
+        m = re.match(r'^(\d+)\.json(\.lock|\.tmp)?$', n)
+        if m and m.group(1) not in live:
+            try:
+                os.remove(os.path.join(STATE_DIR, n))
+            except OSError:
+                pass
+
+
+def build_sessions(panes, tree, now):
+    prune_orphan_state(panes)
+    sessions = []
+    for p in panes:
+        has_claude = tree.has_claude(p['pid'])
+        is_claude = has_claude or 'claude' in p['cmd'].lower() or bool(VERSION_RE.match(p['cmd']))
+        st = read_state(p['id'])
+        if st and not has_claude:  # claude gone, no SessionEnd (crash/kill): drop stale file
+            try:
+                os.remove(os.path.join(STATE_DIR, p['id'].lstrip('%') + '.json'))
+            except OSError:
+                pass
+            st = None
+        s = dict(p, is_claude=is_claude, hooked=bool(st))
+        if not is_claude:
+            sessions.append(s)
+            continue
+        if st:
+            state = st.get('state', 'idle')
+            s['state'], s['state_ts'] = state, st.get('state_ts', now)
+            s['prompt'] = st.get('prompt', '')
+            s['waiting'] = st.get('waiting')
+            tools = list(st.get('tools', {}).values())
+            s['fg_tools'] = sorted([t for t in tools if not t.get('bg') and t.get('name') not in ('Agent', 'Task')],
+                                   key=lambda t: t['ts'])
+            agents = st.get('agents', {})
+            s['agents'] = sorted(agents.values(), key=lambda a: a['ts'])
+            s['last_ts'] = st.get('last_ts', now)
+        else:
+            sc = scrape_state(p)
+            prev = SCRAPE_SINCE.get(p['id'])
+            if not prev or prev[0] != sc:
+                prev = SCRAPE_SINCE[p['id']] = (sc, now)
+            s['state'], s['state_ts'] = sc, prev[1]
+            s['prompt'], s['waiting'], s['fg_tools'], s['agents'], s['last_ts'] = '', None, [], [], now
+        # shell processes: tag fg vs bg by matching against open foreground Bash tools
+        shells = tree.shell_tasks(p['pid']) if has_claude else []
+        fg_bash = [t for t in s['fg_tools'] if t.get('name') == 'Bash']
+        # pair each open fg Bash tool with the process whose age is closest to the tool's age
+        pairs = sorted((abs((now - t['ts']) - sh[0]), si, ti)
+                       for si, sh in enumerate(shells) for ti, t in enumerate(fg_bash))
+        fg_shell, used_t = set(), set()
+        for diff, si, ti in pairs:
+            if diff <= 60 and si not in fg_shell and ti not in used_t:
+                fg_shell.add(si)
+                used_t.add(ti)
+        s['shells'] = [dict(age=a, cmd=c, bg=i not in fg_shell) for i, (a, c) in enumerate(shells)]
+        if st:  # hook state can be stale (no Stop on interrupt / rejected prompt): check the screen
+            fixed = reconcile(st, p['id'], now)
+            if fixed != s['state']:
+                s['state'], s['state_ts'] = fixed, st.get('last_ts', now)
+                if fixed != 'waiting':
+                    s['waiting'] = None
+                if fixed == 'idle':
+                    s['fg_tools'] = []
+        sessions.append(s)
+    return sessions
+
+
+# ── rendering ──────────────────────────────────────────────────────────────
+def session_lines(s, now, width):
+    """-> list of (text, color_key) for one Claude session block."""
+    st = s['state']
+    icon = {'waiting': '?', 'working': '⟳', 'idle': '◉'}.get(st, '·')
+    age = fmt_dur(now - s['state_ts'])
+    scraped = '' if s['hooked'] else '  (no hook data: scraped)'
+    head = f"     {icon} {s['idx']:<4} {st:<8} {age:>7}  {trunc(s.get('prompt', ''), max(10, width - 40))}{scraped}"
+    lines = [(head, st)]
+    w = s.get('waiting')
+    if w:
+        who = f" [{w['agent_type']}]" if w.get('agent_type') else ''
+        lines.append((f"     ? needs you{who}: {w.get('kind', '')} · {trunc(w.get('summary', ''), width - 40)}  (waiting {fmt_dur(now - w['ts'])})", 'waiting'))
+    if s['agents']:
+        counts = {}
+        for a in s['agents']:
+            counts[a['type'] or '?'] = counts.get(a['type'] or '?', 0) + 1
+        desc = ', '.join(f'{k} ×{v}' if v > 1 else k for k, v in counts.items())
+        lines.append((f"     ⛓ {len(s['agents'])} subagent{'s' if len(s['agents']) != 1 else ''}: {trunc(desc, width - 40)}  (oldest {fmt_dur(now - s['agents'][0]['ts'])})", 'agent'))
+    shown_shell = False
+    for sh in s['shells']:
+        shown_shell = True
+        tag = 'bg' if sh['bg'] else 'fg'
+        lines.append((f"     ⏳ {tag} {classify(sh['cmd']):<10} {trunc(sh['cmd'], width - 36)}  ({fmt_dur(sh['age'])})", 'shell'))
+    for t in s['fg_tools']:
+        if t.get('name') == 'Bash' and shown_shell:
+            continue  # already listed via process tree
+        who = f"[{t['agent_type']}] " if t.get('agent_type') else ''
+        lines.append((f"     ▶ {who}{t['kind']}: {trunc(t['summary'], width - 40)}  ({fmt_dur(now - t['ts'])})", 'tool'))
+    if st == 'working' and len(lines) == 1:
+        lines.append((f"     … thinking ({fmt_dur(now - s['last_ts'])} since last event)", 'dim'))
+    return lines
+
+
+def window_header(wi, members, now, width):
+    """One line per tmux window: state, counts, and the most relevant current task."""
+    cl = [s for s in members if s['is_claude']]
+    name = members[0]['win']
+    if not cl:
+        return (f" {wi:>2}  {name:<14} (no Claude)", 'dim', None)
+    states = [s['state'] for s in cl]
+    st = 'waiting' if 'waiting' in states else 'working' if 'working' in states else 'idle'
+    icon = {'waiting': '?', 'working': '⟳', 'idle': '◉'}[st]
+    n_agents = sum(len(s['agents']) for s in cl)
+    n_shell = sum(len(s['shells']) for s in cl)
+    badges = (f'⛓{n_agents} ' if n_agents else '') + (f'⏳{n_shell}' if n_shell else '')
+    # current task: waiting > longest shell > oldest tool > oldest subagent > thinking
+    task = ''
+    for s in cl:
+        wv = s.get('waiting')
+        if wv:
+            task = f"needs you: {trunc(wv.get('summary', ''), 40)} ({fmt_dur(now - wv['ts'])})"
+            break
+    if not task:
+        shells = [(sh['age'], classify(sh['cmd']), sh['cmd']) for s in cl for sh in s['shells']]
+        tools = [(now - t['ts'], t['kind'], t['summary']) for s in cl for t in s['fg_tools'] if t.get('name') != 'Bash']
+        agents = [(now - a['ts'], 'agent', a['type'] or '?') for s in cl for a in s['agents']]
+        for pool in (shells, tools, agents):
+            if pool:
+                age, kind, desc = max(pool)
+                task = f'{kind}: {trunc(desc, 40)} ({fmt_dur(age)})'
+                break
+        if not task and st == 'working':
+            task = 'thinking'
+        if not task and st == 'idle':
+            task = f"idle {fmt_dur(now - min(s['state_ts'] for s in cl))}"
+    return (f" {wi:>2}  {name:<14} {icon} {st:<8} {badges:<8} {trunc(task, max(10, width - 44))}", st, None)
+
+
+def notify(title, subtitle, message):
+    esc = lambda x: x.replace('\\', '\\\\').replace('"', '\\"')
+    subprocess.run(['osascript', '-e',
+                    f'display notification "{esc(message)}" with title "{esc(title)}" subtitle "{esc(subtitle)}"'],
+                   capture_output=True)
+
+
+def main(scr):
+    curses.curs_set(0)
+    scr.nodelay(True)
+    curses.start_color()
+    curses.use_default_colors()
+    dim = 8 if curses.COLORS > 8 else curses.COLOR_WHITE
+    for i, (fg, bg) in enumerate([
+        (curses.COLOR_GREEN, -1), (curses.COLOR_CYAN, -1), (curses.COLOR_YELLOW, -1), (dim, -1),
+        (curses.COLOR_BLACK, curses.COLOR_WHITE), (curses.COLOR_MAGENTA, -1),
+        (curses.COLOR_BLACK, curses.COLOR_YELLOW), (curses.COLOR_BLUE, -1)], start=1):
+        curses.init_pair(i, fg, bg)
+    C = {'working': curses.color_pair(1), 'idle': curses.color_pair(2), 'waiting': curses.color_pair(3),
+         'dim': curses.color_pair(4), 'agent': curses.color_pair(6), 'shell': curses.color_pair(3),
+         'tool': curses.color_pair(8)}
+    HEADER, ATTN = curses.color_pair(5), curses.color_pair(7)
+
+    show_other = True
+    selected = 0
+    last_refresh = 0
+    sessions = []
+    seen_waiting = {}
+    while True:
+        key = scr.getch()
+        if key in (ord('q'), ord('Q')):
+            return
+        if key == ord('a'):
+            show_other = not show_other
+        now = time.time()
+        if now - last_refresh >= 2 or key == ord('r'):
+            sessions = build_sessions(get_panes(), ProcTree(), now)
+            last_refresh = now
+            for s in sessions:
+                if not s['is_claude']:
+                    continue
+                was = seen_waiting.get(s['id'])
+                if s['state'] == 'waiting' and was != 'waiting':
+                    w = s.get('waiting') or {}
+                    notify('tmux-monitor', f"{s['win']} · {s['id']}", trunc(w.get('summary') or 'needs approval', 100))
+                seen_waiting[s['id']] = s['state']
+
+        claude = [s for s in sessions if s['is_claude']]
+        waiting = [s for s in claude if s['state'] == 'waiting']
+        windows = {}
+        for s in sessions:
+            windows.setdefault(s['idx'].split('.')[0], []).append(s)
+        win_order = sorted(windows, key=int)
+        order = [s for wi in win_order for s in windows[wi] if s['is_claude']]  # selectable, window order
+        selected = min(selected, max(0, len(order) - 1))
+        if key in (curses.KEY_DOWN, ord('j')) and selected < len(order) - 1:
+            selected += 1
+        elif key in (curses.KEY_UP, ord('k')) and selected > 0:
+            selected -= 1
+        elif key in (10, 13, curses.KEY_ENTER) and order:
+            idx = order[selected]['idx'].split('.')[0]
+            subprocess.run(['tmux', 'select-window', '-t', f':{idx}'])
+            subprocess.run(['tmux', 'select-pane', '-t', order[selected]['id']])
+
+        h, w = scr.getmaxyx()
+        scr.erase()
+
+        def put(r, c, text, attr=0):
+            if 0 <= r < h and c < w - 1:
+                try:
+                    scr.addstr(r, c, text[: max(0, w - 1 - c)], attr)
+                except curses.error:
+                    pass  # wide glyphs can overflow the last cell; ignore
+
+        nw, nr = len(waiting), sum(1 for s in claude if s['state'] == 'working')
+        put(0, 0, f"  tmux monitor  {time.strftime('%H:%M:%S')}   ?{nw} needs you   ⟳{nr} working   ◉{len(claude) - nw - nr} idle".ljust(w - 1), HEADER)
+
+        # build all lines with owning block index, then scroll to keep selection visible
+        buf, starts = [], {}
+        sel_index = {id(s): gi for gi, s in enumerate(order)}
+        for s in waiting:
+            wv = s.get('waiting') or {}
+            buf.append((f"  ⚠ NEEDS YOU: window {s['idx'].split('.')[0]} {s['win']} · {trunc(wv.get('summary', ''), w - 40)}  ({fmt_dur(now - (wv.get('ts') or s['state_ts']))})".ljust(w - 1), 'attn', None))
+        if waiting:
+            buf.append(('', 'dim', None))
+        for wi in win_order:
+            members = windows[wi]
+            buf.append(window_header(wi, members, now, w))
+            for s in members:
+                if s['is_claude']:
+                    starts[sel_index[id(s)]] = len(buf)
+                    for text, ck in session_lines(s, now, w):
+                        buf.append((text, ck, sel_index[id(s)]))
+                elif show_other:
+                    title = re.sub(r'\s*\(.*?\)\s*-\s*Nvim.*$', '', s['title']) if s['cmd'] == 'nvim' else s['path'].replace(HOME, '~')
+                    buf.append((f"     · {s['idx']:<4} {trunc(s['cmd'], 12):<12} {trunc(title, w - 30)}", 'dim', None))
+            buf.append(('', 'dim', None))
+        if not claude:
+            buf.append(('  no Claude sessions found', 'dim', None))
+
+        body_h = h - 2
+        top = 0
+        if order:
+            sel_start = starts[selected]
+            sel_end = sel_start + sum(1 for _, _, g in buf if g == selected)
+            if sel_end > body_h:
+                top = sel_end - body_h
+            top = min(top, sel_start)
+        for i, (text, ck, g) in enumerate(buf[top: top + body_h]):
+            attr = ATTN | curses.A_BOLD if ck == 'attn' else C.get(ck, 0)
+            if g == selected and order:
+                attr |= curses.A_REVERSE
+                put(1 + i, 0, ' ' * (w - 1), curses.A_REVERSE)
+            put(1 + i, 0, text, attr)
+        put(h - 1, 0, "  ⟳ working  ◉ idle  ? needs you   ⛓ subagents  ⏳ shell (fg/bg)  ▶ tool    [j/k] move  [enter] jump  [a] other panes  [r] refresh  [q] quit".ljust(w - 1), HEADER)
+        scr.refresh()
+        time.sleep(0.25)
+
+
+try:
+    curses.wrapper(main)
+except BaseException:
+    os.makedirs(os.path.dirname(ERR_FILE), exist_ok=True)
+    with open(ERR_FILE, 'w') as f:
+        traceback.print_exc(file=f)
+    raise

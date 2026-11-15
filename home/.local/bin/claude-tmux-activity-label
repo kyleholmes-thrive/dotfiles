@@ -1,0 +1,5 @@
+#!/bin/bash
+# tmux status-right fragment: what Claude is doing in the given pane (arg 1 = pane id).
+v=$(tmux show -pv -t "$1" @claude_activity 2>/dev/null)
+[ -n "$v" ] && printf '#[fg=#181616,bg=#c4b28a,bold] %s #[default] ' "$v"
+exit 0

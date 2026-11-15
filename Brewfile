@@ -1,0 +1,38 @@
+tap "felixkratz/formulae"
+tap "nikitabobko/tap"
+
+brew "bat"
+brew "borders"       # window borders, launched from .aerospace.toml
+brew "btop"
+brew "fd"
+brew "fzf"
+brew "gh"
+brew "git"
+brew "gitmux"        # git status in tmux bar
+brew "jq"
+brew "lazygit"
+brew "lsd"
+brew "neovim"
+brew "node"
+brew "python@3.12"
+brew "ripgrep"
+brew "tmux"
+brew "tmuxai"
+brew "tree"
+
+cask "aerospace"
+cask "alt-tab"
+cask "claude-code-notifier"
+cask "firefox"
+cask "font-hack-nerd-font"
+cask "gimp"
+cask "jordanbaird-ice"
+cask "obsidian"
+cask "ghostty"       # not in the old dump (alacritty was); verify Ghostty is how you installed it
+
+vscode "anthropic.claude-code"
+vscode "mechatroner.rainbow-csv"
+vscode "ms-python.python"
+vscode "ms-python.debugpy"
+vscode "ms-python.vscode-pylance"
+vscode "vscodevim.vim"

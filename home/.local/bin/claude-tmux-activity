@@ -1,0 +1,47 @@
+#!/bin/bash
+# Claude Code hook: publish what Claude is doing to the tmux pane (@claude_activity).
+# Companion to claude-tmux-state. Cleared on Stop/SessionEnd.
+[ -z "$TMUX_PANE" ] && exit 0
+input=$(cat)
+ev=$(jq -r '.hook_event_name // ""' <<<"$input" 2>/dev/null)
+
+case "$ev" in
+  PreToolUse)
+    tool=$(jq -r '.tool_name // ""' <<<"$input")
+    case "$tool" in
+      Bash)
+        cmd=$(jq -r '.tool_input.command // ""' <<<"$input")
+        case "$cmd" in
+          *"snow sql"*|*snowsql*) label="snowflake query" ;;
+          *dbt\ build*|*dbt\ run*|*dbt\ test*|*dbt\ compile*) label="dbt $(grep -Eo 'dbt (build|run|test|compile)' <<<"$cmd" | head -1 | cut -d' ' -f2)" ;;
+          *"gh pr"*) label="gh pr" ;;
+          *git\ *) label="git" ;;
+          *) label="bash" ;;
+        esac ;;
+      Agent|Task) label="agent: $(jq -r '.tool_input.subagent_type // "general"' <<<"$input")" ;;
+      mcp__claude_ai_Snowflake__*) label="snowflake query" ;;
+      mcp__*) label="mcp: $(cut -d_ -f3 <<<"$tool")" ;;
+      Edit|Write|NotebookEdit) label="editing" ;;
+      Read|Grep|Glob) label="reading" ;;
+      EnterPlanMode|ExitPlanMode) label="planning" ;;
+      WebSearch|WebFetch) label="web" ;;
+      Skill) label="skill: $(jq -r '.tool_input.skill // ""' <<<"$input")" ;;
+      SubagentHandback|SendMessage) exit 0 ;;
+      *) label="$tool" ;;
+    esac ;;
+  PostToolUse|PostToolUseFailure) label="thinking" ;;
+  SubagentStart) label="subagent: $(jq -r '.agent_type // .subagent_type // "?"' <<<"$input")" ;;
+  SubagentStop)  label="" ;;
+  Stop|SessionEnd) label="" ;;
+  *) exit 0 ;;
+esac
+
+at=$(jq -r ".agent_type // empty" <<<"$input" 2>/dev/null)
+[ "$ev" = PreToolUse ] && [ -n "$at" ] && label="$at: $label"
+if [ -n "$label" ]; then
+  tmux set-option -p -t "$TMUX_PANE" @claude_activity "$label" 2>/dev/null
+else
+  tmux set-option -p -u -t "$TMUX_PANE" @claude_activity 2>/dev/null
+fi
+tmux refresh-client -S 2>/dev/null
+exit 0

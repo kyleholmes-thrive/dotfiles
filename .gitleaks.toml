@@ -1,0 +1,11 @@
+title = "dotfiles"
+[extend]
+useDefault = true
+[[rules]]
+id = "slack-user-token"
+description = "Slack user/bot token"
+regex = '''xox[abprs]-[0-9A-Za-z-]{10,}'''
+[[rules]]
+id = "atlassian-api-token"
+description = "Atlassian API token"
+regex = '''ATATT[0-9A-Za-z_=-]{20,}'''

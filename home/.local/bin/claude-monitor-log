@@ -1,0 +1,5 @@
+#!/bin/bash
+# Temporary: append raw hook payloads + pane to ~/.claude/monitor/raw.jsonl for schema discovery.
+[ -z "$TMUX_PANE" ] && exit 0
+jq -c --arg pane "$TMUX_PANE" --arg ts "$(date +%s)" '. + {_pane:$pane,_ts:($ts|tonumber)}' >> ~/.claude/monitor/raw.jsonl 2>/dev/null
+exit 0

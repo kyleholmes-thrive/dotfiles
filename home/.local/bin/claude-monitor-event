@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Claude Code hook -> per-pane JSON state for tmux-monitor.
+
+Reads one hook payload on stdin, updates ~/.claude/monitor/state/<pane>.json.
+Registered async on: UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure,
+PermissionRequest, Notification, SubagentStart, SubagentStop, Stop, SessionEnd.
+Never blocks or fails Claude: all errors are swallowed.
+"""
+import fcntl, json, os, re, sys, time
+
+PANE = os.environ.get('TMUX_PANE')
+if not PANE:
+    sys.exit(0)
+
+DIR = os.path.expanduser('~/.claude/monitor/state')
+os.makedirs(DIR, exist_ok=True)
+path = os.path.join(DIR, PANE.lstrip('%') + '.json')
+
+
+def trunc(s, n=90):
+    s = re.sub(r'\s+', ' ', str(s or '')).strip()
+    return s if len(s) <= n else s[: n - 1] + '…'
+
+
+def summarize(tool, ti):
+    ti = ti or {}
+    if tool == 'Bash':
+        cmd = ti.get('command', '')
+        kind = 'shell'
+        if re.search(r'snow(sql)?\s', cmd):
+            kind = 'snowflake'
+        elif re.search(r'\bdbt\s+(build|run|test|compile|parse|ls)', cmd):
+            kind = 'dbt ' + re.search(r'dbt\s+(\w+)', cmd).group(1)
+        elif re.search(r'\bpython3?\b|\buv run\b', cmd):
+            kind = 'python'
+        elif re.search(r'\bgh\s', cmd):
+            kind = 'gh'
+        elif re.search(r'\bgit\s', cmd):
+            kind = 'git'
+        return kind, trunc(ti.get('description') or cmd)
+    if tool in ('Agent', 'Task'):
+        return 'agent', trunc('%s: %s' % (ti.get('subagent_type', 'general'), ti.get('description', '')))
+    if tool in ('Edit', 'Write', 'NotebookEdit', 'Read'):
+        return tool.lower(), os.path.basename(ti.get('file_path', ''))
+    if tool in ('Grep', 'Glob'):
+        return 'search', trunc(ti.get('pattern', ''))
+    if tool == 'Skill':
+        return 'skill', trunc(ti.get('skill', ''))
+    if tool.startswith('mcp__'):
+        parts = tool.split('__')
+        kind = 'snowflake' if 'Snowflake' in tool else 'mcp'
+        return kind, trunc('%s.%s' % (parts[1].replace('claude_ai_', ''), parts[-1]))
+    if tool in ('WebSearch', 'WebFetch'):
+        return 'web', trunc(ti.get('query') or ti.get('url', ''))
+    return tool.lower(), ''
+
+
+def main():
+    d = json.load(sys.stdin)
+    ev = d.get('hook_event_name', '')
+    now = time.time()
+    lock = open(path + '.lock', 'w')
+    fcntl.flock(lock, fcntl.LOCK_EX)
+
+    if ev == 'SessionEnd':
+        for p in (path,):
+            try:
+                os.remove(p)
+            except FileNotFoundError:
+                pass
+        return
+
+    try:
+        st = json.load(open(path))
+    except Exception:
+        st = {}
+    if st.get('session_id') != d.get('session_id'):
+        st = {}  # new session in this pane
+    st.setdefault('tools', {})
+    st.setdefault('agents', {})
+    st['pane'] = PANE
+    st['session_id'] = d.get('session_id')
+    st['cwd'] = d.get('cwd')
+    st['last_event'] = ev
+    st['last_ts'] = now
+    aid = d.get('agent_id')
+
+    def set_state(s):
+        if st.get('state') != s:
+            st['state'] = s
+            st['state_ts'] = now
+
+    if ev == 'UserPromptSubmit':
+        p = (d.get('prompt') or '').lstrip()
+        # harness-injected messages (subagent hand-backs, task notifications) aren't your prompts
+        if not re.match(r'(<agent-message|<task-notification|<system-reminder|\[SYSTEM NOTIFICATION|Another Claude session)', p):
+            st['prompt'] = trunc(p, 120)
+            st['prompt_ts'] = now
+        st['waiting'] = None
+        st['tools'] = {}
+        set_state('working')
+    elif ev == 'PreToolUse':
+        kind, summ = summarize(d.get('tool_name', ''), d.get('tool_input'))
+        tid = d.get('tool_use_id') or str(now)
+        ti = d.get('tool_input') or {}
+        st['tools'][tid] = {
+            'name': d.get('tool_name'), 'kind': kind, 'summary': summ, 'ts': now,
+            'bg': bool(ti.get('run_in_background')), 'agent_id': aid,
+            'agent_type': d.get('agent_type'),
+        }
+        st['waiting'] = None  # permission (if any) was resolved to reach here
+        set_state('working')
+    elif ev in ('PostToolUse', 'PostToolUseFailure'):
+        st['tools'].pop(d.get('tool_use_id'), None)
+        st['waiting'] = None
+        set_state('working')
+    elif ev == 'PermissionRequest':
+        kind, summ = summarize(d.get('tool_name', ''), d.get('tool_input'))
+        st['waiting'] = {'kind': kind, 'tool': d.get('tool_name'), 'summary': summ,
+                         'ts': now, 'agent_id': aid, 'agent_type': d.get('agent_type')}
+        set_state('waiting')
+    elif ev == 'Notification':
+        nt = d.get('notification_type')
+        if nt == 'idle_prompt':
+            set_state('idle')
+        elif nt in ('permission_prompt', 'elicitation_dialog', 'agent_needs_input'):
+            if not st.get('waiting'):
+                st['waiting'] = {'kind': nt, 'tool': None, 'summary': trunc(d.get('message')), 'ts': now}
+            set_state('waiting')
+    elif ev == 'SubagentStart':
+        st['agents'][aid] = {'type': d.get('agent_type'), 'ts': now}
+    elif ev == 'SubagentStop':
+        st['agents'].pop(aid, None)
+        # tools that agent left open are over
+        st['tools'] = {k: v for k, v in st['tools'].items() if v.get('agent_id') != aid}
+    elif ev == 'Stop':
+        st['tools'] = {k: v for k, v in st['tools'].items() if v.get('agent_id')}
+        st['waiting'] = None
+        st['bg_tasks'] = d.get('background_tasks') or []
+        set_state('idle')
+
+    tmp = path + '.tmp'
+    json.dump(st, open(tmp, 'w'))
+    os.replace(tmp, path)
+    os.system('tmux refresh-client -S >/dev/null 2>&1')  # redraw the tab bar now, not at the next 2s tick
+
+
+try:
+    main()
+except Exception:
+    pass
+sys.exit(0)

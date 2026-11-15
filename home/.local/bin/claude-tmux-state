@@ -1,0 +1,44 @@
+#!/bin/bash
+# Claude Code hook: publish session state to the tmux pane (@claude_state) and
+# name the window after the ticket. State is read by tmux status formats.
+# States: running | confirm | idle. Pane options vanish with the pane.
+
+[ -z "$TMUX_PANE" ] && exit 0
+input=$(cat)
+read -r ev nt cwd < <(jq -r '"\(.hook_event_name) \(.notification_type // "-") \(.cwd // "-")"' <<<"$input" 2>/dev/null)
+[ -z "$ev" ] && exit 0
+
+case "$ev" in
+  SessionStart|Stop)         state=idle ;;
+  UserPromptSubmit|PreToolUse|PostToolUse) state=running ;;
+  Notification)
+    case "$nt" in
+      permission_prompt) state=confirm ;;
+      idle_prompt)       state=idle ;;
+      *)                 exit 0 ;;
+    esac ;;
+  SessionEnd)
+    tmux set-option -p -u -t "$TMUX_PANE" @claude_state 2>/dev/null
+    tmux refresh-client -S 2>/dev/null
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+
+tmux set-option -p -t "$TMUX_PANE" @claude_state "$state" 2>/dev/null
+
+# Window name: ticket from the branch of cwd, else from a sibling pane in a
+# ds-worktrees/<ticket> path. Left alone when neither yields a ticket.
+if [ "$ev" = SessionStart ] || [ "$ev" = UserPromptSubmit ]; then
+  ticket=$(git -C "$cwd" rev-parse --abbrev-ref HEAD 2>/dev/null | grep -Eo '^(DS|TMP)-[0-9]+(-[0-9]+)?$')
+  if [ -z "$ticket" ]; then
+    ticket=$(tmux list-panes -t "$TMUX_PANE" -F '#{pane_current_path}' 2>/dev/null \
+      | grep -Eo 'ds-worktrees/[^/]+' | head -1 | cut -d/ -f2)
+  fi
+  if [ -n "$ticket" ]; then
+    cur=$(tmux display-message -p -t "$TMUX_PANE" '#{window_name}')
+    [ "$cur" != "$ticket" ] && tmux rename-window -t "$TMUX_PANE" "$ticket"
+  fi
+fi
+
+tmux refresh-client -S 2>/dev/null
+exit 0

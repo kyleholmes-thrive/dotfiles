@@ -1,0 +1,12 @@
+.DS_Store
+*.bak
+*.bak-*
+*.pre-dotfiles
+*.old
+__pycache__/
+*.pyc
+.env
+.env.*
+*.pem
+*.key
+.secrets.zsh
