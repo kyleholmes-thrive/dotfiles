@@ -22,8 +22,6 @@ brew "tree"
 
 cask "aerospace"
 cask "alt-tab"
-cask "claude-code-notifier"
-cask "firefox"
 cask "font-hack-nerd-font"
 cask "gimp"
 cask "jordanbaird-ice"
