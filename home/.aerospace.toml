@@ -1,6 +1,14 @@
 # Place a copy of this config to ~/.aerospace.toml
 # After that, you can edit ~/.aerospace.toml to your liking
 
+# Config version for compatibility and deprecations
+# See: https://nikitabobko.github.io/AeroSpace/guide#config-version
+config-version = 2
+
+# Workspaces that exist even when empty. Required explicitly under config-version = 2
+# (v1 inferred these from bindings and workspace-to-monitor-force-assignment)
+persistent-workspaces = ['T','C','A','O','B','M','E','S','Z']
+
 # You can use it to add commands that run after login to macOS user session.
 # 'start-at-login' needs to be 'true' for 'after-login-command' to work
 # Available commands: https://nikitabobko.github.io/AeroSpace/commands
@@ -10,7 +18,7 @@ after-login-command = []
 # 'after-startup-command' is run after 'after-login-command'
 # Available commands : https://nikitabobko.github.io/AeroSpace/commands
 after-startup-command = [
-    'exec-and-forget borders active_color=0xff00ddff inactive_color=0xff494d64 width=8.0'
+    'exec-and-forget borders active_color=0xff00ddff inactive_color=0xff494d64 width=8.0',
 ]
 # after-startup-command = ['exec-and-forget sketchybar']
 
@@ -53,6 +61,9 @@ on-focused-monitor-changed = ['move-mouse monitor-lazy-center']
 # Also see: https://nikitabobko.github.io/AeroSpace/goodies#disable-hide-app
 automatically-unhide-macos-hidden-apps = false
 
+# Focus the window under the mouse pointer
+focus-follows-mouse.enabled = true
+
 # Possible values: (qwerty|dvorak|colemak)
 # See https://nikitabobko.github.io/AeroSpace/guide#key-mapping
 [key-mapping]
@@ -75,11 +86,17 @@ automatically-unhide-macos-hidden-apps = false
     outer.right =      5
 
 [workspace-to-monitor-force-assignment]
-# Top monitor (HP VH240a): W = active work (accordion), B = background (tiles)
-W = 'HP'
+# Top monitor (HP VH240a): one workspace per app
+T = 'HP'
+C = 'HP'
+A = 'HP'
+O = 'HP'
 B = 'HP'
-# Bottom monitor (MacBook built-in): S = Slack + Zoom
-S = 'built-in'
+M = 'HP'
+E = 'HP'
+# Bottom monitor (MacBook built-in): Slack, Zoom
+# S and Z intentionally unassigned: force-assignment blocks alt-w / alt-shift-tab moves.
+# Placement is handled in after-startup-command instead.
 
 # 'main' binding mode declaration
 # See: https://nikitabobko.github.io/AeroSpace/guide#binding-modes
@@ -135,14 +152,30 @@ S = 'built-in'
     alt-equal = 'resize smart +50'
 
     # See: https://nikitabobko.github.io/AeroSpace/commands#workspace
-    alt-w = ['workspace W']
+    # Workspace switch (letter = app)
+    alt-t = ['workspace T']
+    alt-c = ['workspace C']
+    alt-a = ['workspace A']
+    alt-o = ['workspace O']
     alt-b = ['workspace B']
+    alt-m = ['workspace M']
+    alt-e = ['workspace E']
     alt-s = ['workspace S']
+    alt-z = ['workspace Z']
+    # Call mode: focus Zoom and throw it to the other monitor (press again to send back)
+    alt-w = ['workspace Z', 'move-workspace-to-monitor --wrap-around next']
 
     # See: https://nikitabobko.github.io/AeroSpace/commands#move-node-to-workspace
-    alt-shift-w = ['move-node-to-workspace W']
+    # Move window to workspace
+    alt-shift-t = ['move-node-to-workspace T']
+    alt-shift-c = ['move-node-to-workspace C']
+    alt-shift-a = ['move-node-to-workspace A']
+    alt-shift-o = ['move-node-to-workspace O']
     alt-shift-b = ['move-node-to-workspace B']
+    alt-shift-m = ['move-node-to-workspace M']
+    alt-shift-e = ['move-node-to-workspace E']
     alt-shift-s = ['move-node-to-workspace S']
+    alt-shift-z = ['move-node-to-workspace Z']
 
     # See: https://nikitabobko.github.io/AeroSpace/commands#workspace-back-and-forth
     alt-tab = 'workspace-back-and-forth'
@@ -174,38 +207,57 @@ S = 'built-in'
     up = 'volume up'
     shift-down = ['volume set 0', 'mode main']
 
-# Workspace W = active work, accordion layout (no per-workspace default layout
-# in AeroSpace, so set it as windows land)
+# One workspace per app
 [[on-window-detected]]
 if.app-id = 'com.mitchellh.ghostty'
-run = ['move-node-to-workspace W', 'layout accordion']
+run = 'move-node-to-workspace T'
 
 [[on-window-detected]]
 if.app-id = 'com.microsoft.VSCode'
-run = ['move-node-to-workspace W', 'layout accordion']
+run = 'move-node-to-workspace C'
+
+[[on-window-detected]]
+if.app-id = 'com.anthropic.claudefordesktop'
+run = 'move-node-to-workspace A'
+
+[[on-window-detected]]
+if.app-id = 'md.obsidian'
+run = 'move-node-to-workspace O'
 
 [[on-window-detected]]
 if.app-id = 'app.zen-browser.zen'
-run = ['move-node-to-workspace W', 'layout accordion']
+run = ['move-node-to-workspace B', 'layout h_accordion']
+
+[[on-window-detected]]
+if.app-id = 'com.google.Chrome'
+run = ['move-node-to-workspace B', 'layout h_accordion']
+
+[[on-window-detected]]
+if.app-id = 'org.mozilla.firefox'
+run = ['move-node-to-workspace B', 'layout h_accordion']
+
+[[on-window-detected]]
+if.app-id = 'com.spotify.client'
+run = 'move-node-to-workspace M'
 
 [[on-window-detected]]
 if.app-id = 'com.microsoft.Excel'
-run = ['move-node-to-workspace W', 'layout accordion']
+run = 'move-node-to-workspace E'
 
 [[on-window-detected]]
 if.app-id = 'com.apple.finder'
-run = ['move-node-to-workspace W', 'layout accordion']
+run = 'layout floating'
 
-# Workspace B = background, tiles (default-root-container-layout)
-[[on-window-detected]]
-if.app-id = 'com.spotify.client'
-run = 'move-node-to-workspace B'
-
-# Workspace S = Slack + Zoom
 [[on-window-detected]]
 if.app-id = 'com.tinyspeck.slackmacgap'
 run = 'move-node-to-workspace S'
 
+# Zoom home/chat window floats; the meeting window stays tiled (must precede the catch-all below)
 [[on-window-detected]]
 if.app-id = 'us.zoom.xos'
-run = 'move-node-to-workspace S'
+if.window-title-regex-substring = 'Zoom Workplace'
+run = ['move-node-to-workspace Z', 'layout floating']
+
+[[on-window-detected]]
+if.app-id = 'us.zoom.xos'
+run = 'move-node-to-workspace Z'
